@@ -5,13 +5,13 @@ import { CLASSES } from './types';
 // These are real voice IDs from the ElevenLabs shared voice library.
 // Fallback: if a voice is unavailable, the AgentManager will use the default voice.
 export const VOICE_IDS: Record<CharacterClass | 'dm', string> = {
-  fighter:  'iPYqcpY8j8Ap4jUf28I3', // Michael - Gruff and Serious
-  wizard:   'y0SYydk17lMbUIUvSf3N', // AK - British Posh Well-Spoken Old Man
-  rogue:    'u38fdtX4yQwE9e1F0vPp', // Keith - Smooth, Brotherly and Commanding
-  cleric:   'Kd8dIzBuJvT1diS5oAPR', // Christiania - Gentle and Natural
-  ranger:   'k0oRjDwazplPRQKtXvUn', // Zach - Storyteller, weathered
-  paladin:  'QAlBx2WkuDvnA4Pv1guw', // Stephen - Solemn, Rich and Flat
-  dm:       '0wg6fPA7PA9n5PKb8N2e', // Daniel - Powerful, Smooth Male Voice (deep cinematic)
+  fighter:  'SOYHLrjzK2X1ezoPC6cr', // Harry - Fierce Warrior
+  wizard:   'onwK4e9ZLuTAKqWW03F9', // Daniel - Steady, British, Formal
+  rogue:    'N2lVS1w4EtoT3dr4eOWO', // Callum - Husky Trickster
+  cleric:   'EXAVITQu4vr4xnSDxMaL', // Sarah - Mature, Reassuring
+  ranger:   'JBFqnCBsd6RMkjVDRZzb', // George - Warm Storyteller
+  paladin:  'pqHfZKP75CvOlQylNhV4', // Bill - Wise, Mature
+  dm:       'nPczCjzI2devNBz1zQrb', // Brian - Deep, Resonant
 };
 
 // ─── DM Configuration ────────────────────────────────────────────────────────

@@ -16,13 +16,13 @@ export function ChatLog() {
 
   return (
     <div
-      className="absolute bottom-4 right-4 pointer-events-auto"
-      style={{ width: '280px', zIndex: 30 }}
+      className="absolute right-3 pointer-events-auto flex flex-col"
+      style={{ width: 'min(280px, calc(100vw - 24px))', zIndex: 30, bottom: '12px', maxHeight: 'calc(100vh - 80px)' }}
     >
       {/* Header */}
       <button
         onClick={() => setCollapsed((c) => !c)}
-        className="w-full flex items-center justify-between px-3 py-2 rounded-t-sm transition-colors"
+        className="w-full flex items-center justify-between px-3 py-2 rounded-t-sm transition-colors flex-shrink-0"
         style={{
           background: 'hsl(24 20% 8% / 0.92)',
           boxShadow: 'inset 0 0 0 1px hsl(var(--ember) / 0.3)',
@@ -45,9 +45,9 @@ export function ChatLog() {
       {/* Log body */}
       {!collapsed && (
         <div
-          className="overflow-y-auto rounded-b-sm"
+          className="overflow-y-auto rounded-b-sm flex-1 min-h-0"
           style={{
-            maxHeight: '40vh',
+            maxHeight: '35vh',
             background: 'hsl(24 20% 6% / 0.88)',
             boxShadow: 'inset 0 0 0 1px hsl(var(--ember) / 0.2)',
             backdropFilter: 'blur(4px)',

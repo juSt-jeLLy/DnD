@@ -21,16 +21,34 @@ function CameraRig() {
   const targetEye = useRef(new THREE.Vector3());
   const targetLook = useRef(new THREE.Vector3());
   const currentLook = useRef(new THREE.Vector3());
-  const mouse = useRef({ x: 0, y: 0 });
+  // drag state: accumulated offset while dragging
+  const drag = useRef({ active: false, startX: 0, startY: 0, yaw: 0, pitch: 0, baseYaw: 0, basePitch: 0 });
 
   useEffect(() => {
-    const handle = (e: MouseEvent) => {
-      const nx = (e.clientX / window.innerWidth) * 2 - 1;
-      const ny = (e.clientY / window.innerHeight) * 2 - 1;
-      mouse.current = { x: nx, y: ny };
+    const onDown = (e: MouseEvent) => {
+      drag.current.active = true;
+      drag.current.startX = e.clientX;
+      drag.current.startY = e.clientY;
+      drag.current.baseYaw = drag.current.yaw;
+      drag.current.basePitch = drag.current.pitch;
     };
-    window.addEventListener('mousemove', handle);
-    return () => window.removeEventListener('mousemove', handle);
+    const onMove = (e: MouseEvent) => {
+      if (!drag.current.active) return;
+      const dx = (e.clientX - drag.current.startX) / window.innerWidth;
+      const dy = (e.clientY - drag.current.startY) / window.innerHeight;
+      drag.current.yaw = drag.current.baseYaw + dx * Math.PI * 1.2;
+      drag.current.pitch = Math.max(-Math.PI / 8, Math.min(Math.PI / 8, drag.current.basePitch - dy * Math.PI * 0.5));
+    };
+    const onUp = () => { drag.current.active = false; };
+
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
   }, []);
 
   useEffect(() => {
@@ -38,6 +56,11 @@ function CameraRig() {
     targetEye.current.copy(eye);
     targetLook.current.copy(target);
     currentLook.current.copy(target);
+    // reset drag offsets on seat change
+    drag.current.yaw = 0;
+    drag.current.pitch = 0;
+    drag.current.baseYaw = 0;
+    drag.current.basePitch = 0;
   }, [mySeat, players]);
 
   useFrame((_, delta) => {
@@ -47,9 +70,9 @@ function CameraRig() {
     if (activeSeat === mySeat) pushed.lerp(target, 0.05);
     targetEye.current.lerp(pushed, Math.min(1, delta * 4));
 
-    // Mouse look: up to ±60° horiz, ±15° vert
-    const yaw = mouse.current.x * Math.PI / 3.2;
-    const pitch = mouse.current.y * Math.PI / 12;
+    // Drag look: accumulated yaw/pitch from drag
+    const yaw = drag.current.yaw;
+    const pitch = drag.current.pitch;
     const baseForward = new THREE.Vector3().subVectors(target, eye).normalize();
     const up = new THREE.Vector3(0, 1, 0);
     const right = new THREE.Vector3().crossVectors(baseForward, up).normalize();
@@ -126,6 +149,7 @@ export function TavernScene() {
       dpr={[1, 2]}
       gl={{ antialias: true, toneMapping: THREE.ACESFilmicToneMapping, toneMappingExposure: 1.1 }}
       camera={{ position: [0, 1.35, 2.4], fov: 58 }}
+      style={{ cursor: 'grab' }}
     >
       <color attach="background" args={['#06040a']} />
       <fog attach="fog" args={['#06040a', 6, 16]} />

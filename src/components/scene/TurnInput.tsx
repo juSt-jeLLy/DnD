@@ -61,8 +61,14 @@ export function TurnInput({ onSubmit }: Props) {
 
   return (
     <div
-      className="absolute bottom-4 left-1/2 -translate-x-1/2 pointer-events-auto"
-      style={{ width: 'min(520px, 92vw)', zIndex: 30 }}
+      className="absolute pointer-events-auto"
+      style={{ 
+        left: '12px',
+        right: 'min(304px, calc(100vw - 24px))',
+        bottom: '12px',
+        minWidth: '240px',
+        zIndex: 30 
+      }}
     >
       <div
         className="rounded-sm px-4 py-3"
