@@ -91,7 +91,7 @@ export default function TableHUD() {
         </div>
 
         <p className="font-scribe italic text-parchment/40 text-xs mt-1 text-right max-w-[260px]">
-          Move your mouse to look around the table. Switch seats to see each perspective.
+          Click and drag to look around. Switch seats to change perspective.
         </p>
       </div>
     </>

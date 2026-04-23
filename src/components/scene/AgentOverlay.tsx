@@ -1,13 +1,58 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { useGame } from '@/game/store';
-import { agentManager } from '@/game/agentManager';
+import { agentManager, setDMTranscriptNotifier, setDMModeChangeNotifier } from '@/game/agentManager';
 import { SpeechBubble } from './SpeechBubble';
 import { ChatLog } from './ChatLog';
 import { TurnInput } from './TurnInput';
 import type { ChatEntry } from '@/game/types';
+import { CLASS_BY_ID } from '@/game/types';
+import { PLAYER_SYSTEM_PROMPTS } from '@/game/agentConfig';
 
 // Module-level flag — survives React remounts in development
 let sessionStarted = false;
+
+// ─── DM mode tracking ─────────────────────────────────────────────────────
+// Module-level so it's accessible from both the component and the wait function.
+let dmMode: 'speaking' | 'listening' = 'listening';
+let dmSpeakSentAt = 0;
+
+export function notifyDMTranscript() {
+  // kept for AgentManager compatibility — no longer used for timing
+}
+
+export function notifyDMModeChange(mode: 'speaking' | 'listening') {
+  dmMode = mode;
+}
+
+/**
+ * Wait until the DM has finished speaking completely.
+ * Waits for speaking to start, then waits for listening to settle.
+ */
+async function waitForDMFinished(timeoutMs = 45000, settleMs = 2000): Promise<void> {
+  const waitStart = Date.now();
+
+  // Phase 1: wait for DM to start speaking (up to 10s)
+  const startDeadline = waitStart + 10000;
+  while (Date.now() < startDeadline) {
+    if (dmMode === 'speaking') break;
+    await new Promise<void>((r) => setTimeout(r, 100));
+  }
+
+  // If DM never started speaking, just return (nothing to wait for)
+  if (dmMode !== 'speaking' && Date.now() >= startDeadline) return;
+
+  // Phase 2: wait for DM to finish — mode goes to 'listening' and stays there
+  let listeningSince: number | null = null;
+  while (Date.now() - waitStart < timeoutMs) {
+    if (dmMode === 'speaking') {
+      listeningSince = null; // still speaking, reset
+    } else if (dmMode === 'listening') {
+      if (listeningSince === null) listeningSince = Date.now();
+      if (Date.now() - listeningSince >= settleMs) return; // done
+    }
+    await new Promise<void>((r) => setTimeout(r, 100));
+  }
+}
 
 const SEAT_SCREEN_POSITIONS: Record<number, { x: number; y: number }> = {
   [-1]: { x: 50, y: 16 },
@@ -19,6 +64,11 @@ const SEAT_SCREEN_POSITIONS: Record<number, { x: number; y: number }> = {
 function getSeatPos(i: number) { return SEAT_SCREEN_POSITIONS[i] ?? { x: 50, y: 50 }; }
 
 type GamePhase = 'idle' | 'dm-speaking' | 'agent-turn' | 'human-turn' | 'waiting';
+const INITIAL_SESSION_BOOT_MS = 500;
+const AGENT_POLL_INTERVAL_MS = 200;
+const AGENT_SETTLE_TIMEOUT_MS = 30000;
+const AGENT_LISTENING_SETTLE_MS = 1400;
+const TURN_ADVANCE_DELAY_MS = 1200;
 
 export function AgentOverlay() {
   const { session, chatLog, setTurnState, setActiveSeatAndSync, appendChat } = useGame();
@@ -36,7 +86,61 @@ export function AgentOverlay() {
   const initialized = useRef(false);
   const roundActionsRef = useRef<Record<number, string>>({});
   const chatLogRef = useRef(chatLog);
+  const agentModeRef = useRef<'speaking' | 'listening'>(agentMode);
+  const timeoutIdsRef = useRef<number[]>([]);
+  const cancelledRef = useRef(false);
+  const currentSeatRef = useRef(0); // always up-to-date seat index for callbacks
+  const seatsRef = useRef(seats);   // always up-to-date seats for callbacks
   chatLogRef.current = chatLog;
+  agentModeRef.current = agentMode;
+  seatsRef.current = seats;
+
+  const scheduleTimeout = useCallback((fn: () => void, ms: number) => {
+    const id = window.setTimeout(() => {
+      timeoutIdsRef.current = timeoutIdsRef.current.filter((t) => t !== id);
+      fn();
+    }, ms);
+    timeoutIdsRef.current.push(id);
+    return id;
+  }, []);
+
+  const waitForAgentToSettle = useCallback(async (
+    timeoutMs = AGENT_SETTLE_TIMEOUT_MS,
+    settleMs = AGENT_LISTENING_SETTLE_MS,
+    forceSawSpeaking = false,
+  ) => {
+    const startedAt = Date.now();
+    let sawSpeaking = forceSawSpeaking || agentModeRef.current === 'speaking';
+    let listeningSince: number | null =
+      agentModeRef.current === 'listening' ? Date.now() : null;
+
+    while (!cancelledRef.current && Date.now() - startedAt < timeoutMs) {
+      // Check either the agent session (if active) or the DM session
+      const isActive = agentManager.isAgentSessionReady() || agentManager.isConversationActive();
+      const mode = agentModeRef.current;
+
+      if (!isActive) return;
+
+      if (mode === 'speaking') {
+        sawSpeaking = true;
+        listeningSince = null;
+      } else if (mode === 'listening' && listeningSince === null) {
+        listeningSince = Date.now();
+      }
+
+      if (
+        sawSpeaking &&
+        listeningSince !== null &&
+        Date.now() - listeningSince >= settleMs
+      ) {
+        return;
+      }
+
+      await new Promise<void>((resolve) => {
+        window.setTimeout(resolve, AGENT_POLL_INTERVAL_MS);
+      });
+    }
+  }, []);
 
   // ─── Callbacks ─────────────────────────────────────────────────────────────
   const handleTranscript = useCallback((entry: ChatEntry) => {
@@ -45,17 +149,21 @@ export function AgentOverlay() {
   }, [appendChat]);
 
   useEffect(() => {
+    // Wire up DM notifiers
+    setDMTranscriptNotifier(notifyDMTranscript);
+    setDMModeChangeNotifier(notifyDMModeChange);
     agentManager.setCallbacks(
       handleTranscript,
       (seatIndex, mode) => {
-        if (seatIndex === agentManager.getActiveSeatIndex()) setAgentMode(mode);
+        const activeSeat = agentManager.getActiveSeatIndex();
+        if (seatIndex === activeSeat || seatIndex === -1) setAgentMode(mode);
       },
       (err) => {
         setConnectionError(err);
-        setTimeout(() => setConnectionError(null), 6000);
+        scheduleTimeout(() => setConnectionError(null), 6000);
       },
     );
-  }, [handleTranscript]);
+  }, [handleTranscript, scheduleTimeout]);
 
   useEffect(() => {
     if (chatLog.length > 0) setActiveBubble(chatLog[chatLog.length - 1]);
@@ -64,8 +172,8 @@ export function AgentOverlay() {
   // ─── Session start — fires once when the table phase loads ─────────────────
   useEffect(() => {
     if (initialized.current || sessionStarted) return;
-    // Wait a tick to ensure agents are registered from SoloSetup
-    const timer = setTimeout(async () => {
+    // Use plain setTimeout (not scheduleTimeout) to avoid dep-loop re-runs
+    const timer = window.setTimeout(async () => {
       if (initialized.current || sessionStarted) return;
       initialized.current = true;
       sessionStarted = true;      if (!agentManager.hasSession(-1)) {
@@ -81,21 +189,17 @@ export function AgentOverlay() {
       setTurnState('dm-narrating');
       setStatusMsg('The Dungeon Master is connecting...');
 
-      const conv = await agentManager.startDMConversation(
-        'You are starting a new D&D session in a dark tavern in Thornwall. ' +
-        'Describe the scene vividly in 2-3 sentences — the atmosphere, the candlelight, the tension. ' +
-        'Mention two missions are available: The Ember Vault and The Betrayal at Thornwall. ' +
-        'End by asking the party what they want to do.',
-      );
+      const conv = await agentManager.startDMSession();
 
       setStatusMsg('');
 
       if (conv) {
         setTurnState('idle');
-        // Unmute mic so human can speak to DM during opening
-        agentManager.enableMicForHuman();
-        // Give DM time to speak the opening, then start round 1
-        setTimeout(() => startRound(), 5000);
+        // Wait for DM to finish its full opening narration
+        dmSpeakSentAt = Date.now();
+        await waitForDMFinished();
+        if (cancelledRef.current) return;
+        startRound();
       } else {
         // DM failed to connect — go straight to human turn
         setGamePhase('human-turn');
@@ -103,16 +207,24 @@ export function AgentOverlay() {
         setCurrentSeat(mySeat);
         setActiveSeatAndSync(mySeat);
       }
-    }, 500);
+    }, INITIAL_SESSION_BOOT_MS);
 
     return () => clearTimeout(timer);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Reset module flag when leaving the table
+  // Reset module flag when leaving the table (unmount only, not re-renders)
   useEffect(() => {
     return () => {
-      sessionStarted = false;
+      cancelledRef.current = true;
+      timeoutIdsRef.current.forEach((id) => clearTimeout(id));
+      timeoutIdsRef.current = [];
+      // Terminate immediately so the WebSocket closes before any remount starts
       agentManager.terminateAll();
+      // Delay the flag reset so React dev double-invoke doesn't clear it
+      // before the second mount's init check runs
+      window.setTimeout(() => {
+        sessionStarted = false;
+      }, 500);
     };
   }, []);
 
@@ -123,6 +235,8 @@ export function AgentOverlay() {
     processTurn(0);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Keep a stable turn-loop callback for this mounted table session.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   const processTurn = useCallback(async (seatIndex: number) => {
     if (seatIndex >= players) {
       resolveRound();
@@ -130,109 +244,135 @@ export function AgentOverlay() {
     }
 
     setCurrentSeat(seatIndex);
+    currentSeatRef.current = seatIndex;
     setActiveSeatAndSync(seatIndex);
 
-    const seat = seats[seatIndex];
+    const seat = seatsRef.current[seatIndex];
     const isAgent = isSolo && seat?.isAgent;
-    const isHuman = seatIndex === mySeat;
+    // In solo: only the player's own seat is human. In multiplayer: every seat is human.
+    const isHuman = isSolo ? seatIndex === mySeat : true;
 
     if (isAgent) {
       setGamePhase('agent-turn');
       setTurnState('agent-thinking');
 
-      const context = chatLogRef.current.slice(-3)
+      const agent = seatsRef.current[seatIndex];
+      const classDef = agent?.className ? CLASS_BY_ID[agent.className] : null;
+      const agentContext = chatLogRef.current.slice(-3)
         .map((e) => `${e.speakerName}: ${e.text}`).join('. ');
 
-      const conv = await agentManager.startPlayerAgentTurn(seatIndex, context);
+      const context = `The party is in a tavern in Thornwall. Recent events: ${agentContext || 'the party has just arrived'}. ` +
+        `Your personality: ${classDef ? PLAYER_SYSTEM_PROMPTS[agent.className!].split('\n')[0] : 'brave and determined'}.`;
 
-      if (conv) {
-        // Wait for agent to finish speaking then move on
-        // We poll isOpen() — when it disconnects naturally or after timeout, advance
-        let waited = 0;
-        const poll = setInterval(async () => {
-          waited += 500;
-          const stillOpen = conv.isOpen();
-          if (!stillOpen || waited >= 12000) {
-            clearInterval(poll);
-            await agentManager.endActiveConversation();
-            setTurnState('idle');
-            setTimeout(() => processTurn(seatIndex + 1), 800);
-          }
-        }, 500);
-      } else {
-        setTurnState('idle');
-        setTimeout(() => processTurn(seatIndex + 1), 800);
-      }
+      // Use TTS directly — no WebSocket session needed for agent turns
+      await agentManager.playAgentTurn(seatIndex, context);
+
+      if (cancelledRef.current) return;
+      setTurnState('idle');
+      scheduleTimeout(() => processTurn(seatIndex + 1), TURN_ADVANCE_DELAY_MS);
     } else if (isHuman) {
       setGamePhase('human-turn');
       setTurnState('human-input');
 
-      // Start DM session so DM can prompt the human
-      const context = chatLogRef.current.slice(-3)
+      const humanContext = chatLogRef.current.slice(-4)
         .map((e) => `${e.speakerName}: ${e.text}`).join('. ');
-
-      agentManager.startDMConversation(
-        `It is ${seat?.charName ?? 'the player'}'s turn. ` +
-        `Ask them what they want to do. Context: ${context || 'the party is at the tavern table'}. ` +
-        `Keep it to one sentence.`,
-      ).then((conv) => {
-        // Unmute mic so human can speak to the DM
-        if (conv) agentManager.enableMicForHuman();
-      });
+      const ready = await agentManager.waitForSessionReady();
+      if (ready) {
+        agentManager.speak(
+          `In English only: It is ${seat?.charName ?? `Player ${seatIndex + 1}`}'s turn. ` +
+          `Context so far: ${humanContext || 'the party is at the tavern table'}. ` +
+          `Ask them what they want to do next, in one sentence.`
+        );
+        dmSpeakSentAt = Date.now();
+        await waitForDMFinished();
+        agentManager.enableMicForHuman();
+      }
     } else {
-      setGamePhase('waiting');
-      setTurnState('idle');
+      // Multiplayer: waiting for another player's turn
+      // If seat is unclaimed, skip it automatically
+      if (!seat?.claimed) {
+        scheduleTimeout(() => processTurn(seatIndex + 1), 500);
+      } else {
+        setGamePhase('waiting');
+        setTurnState('idle');
+        // In multiplayer, the TableHUD "PASS TURN" button advances the turn
+      }
     }
-  }, [players, seats, isSolo, mySeat, setActiveSeatAndSync, setTurnState]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [
+    players,
+    seats,
+    isSolo,
+    mySeat,
+    scheduleTimeout,
+    setActiveSeatAndSync,
+    setTurnState,
+    waitForAgentToSettle,
+  ]);
 
   const handleHumanAction = useCallback(async (actionText: string) => {
-    const seat = seats[mySeat];
+    // Use ref (not state) so this always has the latest seat even in stale closures
+    const activeSeatIndex = currentSeatRef.current;
+    const seat = seatsRef.current[activeSeatIndex];
     appendChat({
       id: crypto.randomUUID(),
-      seatIndex: mySeat,
-      speakerName: seat?.charName ?? 'You',
+      seatIndex: activeSeatIndex,
+      speakerName: seat?.charName ?? `Player ${activeSeatIndex + 1}`,
       className: seat?.className,
       text: actionText,
       timestamp: Date.now(),
     });
 
-    roundActionsRef.current[mySeat] = actionText;
+    roundActionsRef.current[activeSeatIndex] = actionText;
     setRoundActionsState({ ...roundActionsRef.current });
 
-    // Send to DM as a user message (DM session should be active)
-    agentManager.sendUserMessage(actionText);
+    agentManager.disableMic();
+
+    // DM narrates the outcome with full context
+    const recentContext = chatLogRef.current.slice(-4)
+      .map((e) => `${e.speakerName}: ${e.text}`).join('. ');
+    agentManager.speak(
+      `In English only: ${seat?.charName ?? `Player ${activeSeatIndex + 1}`} declared: "${actionText}". ` +
+      `Context so far: ${recentContext || 'the party is at the tavern table'}. ` +
+      `Narrate what happens as a result in 2-3 sentences, then set up what the next player faces.`
+    );
 
     setGamePhase('dm-speaking');
     setTurnState('dm-narrating');
 
-    // Give DM time to respond, then move to next seat
-    setTimeout(() => {
-      setTurnState('idle');
-      processTurn(mySeat + 1);
-    }, 5000);
-  }, [mySeat, seats, appendChat, setTurnState]); // eslint-disable-line react-hooks/exhaustive-deps
+    dmSpeakSentAt = Date.now();
+    await waitForDMFinished();
+    if (cancelledRef.current) return;
+
+    setTurnState('idle');
+    scheduleTimeout(() => processTurn(activeSeatIndex + 1), TURN_ADVANCE_DELAY_MS);
+  }, [seats, appendChat, processTurn, scheduleTimeout, setTurnState, waitForAgentToSettle]);
 
   const resolveRound = useCallback(async () => {
     setGamePhase('dm-speaking');
     setTurnState('dm-narrating');
 
     const summary = Object.entries(roundActionsRef.current)
-      .map(([i, a]) => `${seats[Number(i)]?.charName ?? `Player ${Number(i) + 1}`}: "${a}"`)
+      .map(([i, a]) => `${seatsRef.current[Number(i)]?.charName ?? `Player ${Number(i) + 1}`}: "${a}"`)
       .join('. ');
 
     const prompt = summary
-      ? `All players declared their actions: ${summary}. ` +
+      ? `In English only: All players declared their actions: ${summary}. ` +
         `Narrate the dramatic outcome in 3-4 sentences. Then describe what the party sees next and ask what they want to do.`
-      : `Narrate what happens next dramatically, then ask the party what they want to do.`;
+      : `In English only: Narrate what happens next dramatically, then ask the party what they want to do.`;
 
-    await agentManager.startDMConversation(prompt);
+    const ready = await agentManager.waitForSessionReady();
+    if (ready) {
+      dmSpeakSentAt = Date.now();
+      agentManager.speak(prompt);
+    }
+    await waitForDMFinished();
+    await waitForDMFinished();
+    if (cancelledRef.current) return;
 
-    setTimeout(() => {
-      setGamePhase('idle');
-      setTurnState('idle');
-      startRound();
-    }, 7000);
-  }, [seats, setTurnState, startRound]);
+    setGamePhase('idle');
+    setTurnState('idle');
+    scheduleTimeout(() => startRound(), TURN_ADVANCE_DELAY_MS);
+  }, [scheduleTimeout, seats, setTurnState, startRound, waitForAgentToSettle]);
 
   const bubblePos = activeBubble ? getSeatPos(activeBubble.seatIndex) : { x: 50, y: 50 };
 
@@ -254,7 +394,7 @@ export function AgentOverlay() {
 
       {/* Status / connecting message */}
       {statusMsg && (
-        <div className="absolute pointer-events-none" style={{ left: '50%', top: '8%', transform: 'translate(-50%,0)', zIndex: 20 }}>
+        <div className="absolute pointer-events-none" style={{ left: '50%', top: '8%', transform: 'translate(-50%,0)', zIndex: 20, maxWidth: 'calc(100vw - 32px)' }}>
           <div className="rounded-sm px-4 py-1.5" style={{ background: 'hsl(24 20% 8% / 0.92)', boxShadow: 'inset 0 0 0 1px hsl(var(--ember)/0.4)' }}>
             <span className="font-tome text-[11px] tracking-[0.25em] text-ember/70 animate-pulse">{statusMsg}</span>
           </div>
@@ -263,14 +403,14 @@ export function AgentOverlay() {
 
       {/* DM speaking */}
       {gamePhase === 'dm-speaking' && !statusMsg && (
-        <div className="absolute pointer-events-none" style={{ left: '50%', top: '8%', transform: 'translate(-50%,0)', zIndex: 20 }}>
+        <div className="absolute pointer-events-none" style={{ left: '50%', top: '8%', transform: 'translate(-50%,0)', zIndex: 20, maxWidth: 'calc(100vw - 32px)' }}>
           <div className="rounded-sm px-4 py-1.5 flex items-center gap-2" style={{ background: 'hsl(24 20% 8% / 0.92)', boxShadow: 'inset 0 0 0 1px hsl(var(--ember)/0.5)' }}>
-            <span className="inline-block w-2 h-2 rounded-full" style={{
+            <span className="inline-block w-2 h-2 rounded-full flex-shrink-0" style={{
               background: agentMode === 'speaking' ? 'hsl(var(--ember))' : 'hsl(var(--ink)/0.4)',
               boxShadow: agentMode === 'speaking' ? '0 0 8px hsl(var(--ember))' : 'none',
               transition: 'all 0.3s',
             }} />
-            <span className="font-tome text-[11px] tracking-[0.25em] text-ember/80">
+            <span className="font-tome text-[11px] tracking-[0.25em] text-ember/80 whitespace-nowrap">
               {agentMode === 'speaking' ? '◈ THE DM SPEAKS...' : '◈ THE DM LISTENS...'}
             </span>
           </div>
@@ -279,10 +419,10 @@ export function AgentOverlay() {
 
       {/* Agent turn */}
       {gamePhase === 'agent-turn' && (
-        <div className="absolute pointer-events-none" style={{ left: `${getSeatPos(currentSeat).x}%`, top: `${getSeatPos(currentSeat).y}%`, transform: 'translate(-50%,-110%)', zIndex: 20 }}>
+        <div className="absolute pointer-events-none" style={{ left: `${Math.min(Math.max(getSeatPos(currentSeat).x, 10), 90)}%`, top: `${getSeatPos(currentSeat).y}%`, transform: 'translate(-50%,-110%)', zIndex: 20, maxWidth: 'calc(100vw - 32px)' }}>
           <div className="rounded-sm px-3 py-1.5 flex items-center gap-2" style={{ background: 'hsl(24 20% 8% / 0.88)', boxShadow: 'inset 0 0 0 1px hsl(var(--rune)/0.4)' }}>
-            <span className="inline-block w-1.5 h-1.5 rounded-full animate-pulse" style={{ background: 'hsl(var(--rune))' }} />
-            <span className="font-scribe italic text-ink/70 text-sm">
+            <span className="inline-block w-1.5 h-1.5 rounded-full animate-pulse flex-shrink-0" style={{ background: 'hsl(var(--rune))' }} />
+            <span className="font-scribe italic text-ink/70 text-sm whitespace-nowrap">
               {seats[currentSeat]?.charName ?? 'Agent'} is speaking...
             </span>
           </div>
@@ -291,9 +431,9 @@ export function AgentOverlay() {
 
       {/* Waiting for other player (multiplayer) */}
       {gamePhase === 'waiting' && (
-        <div className="absolute bottom-4 left-1/2 -translate-x-1/2 pointer-events-none" style={{ zIndex: 20 }}>
+        <div className="absolute bottom-16 left-1/2 -translate-x-1/2 pointer-events-none" style={{ zIndex: 20, maxWidth: 'calc(100vw - 32px)' }}>
           <div className="rounded-sm px-4 py-2" style={{ background: 'hsl(24 20% 8% / 0.88)', boxShadow: 'inset 0 0 0 1px hsl(var(--ink)/0.2)' }}>
-            <span className="font-scribe italic text-ink/50 text-sm">
+            <span className="font-scribe italic text-ink/50 text-sm whitespace-nowrap">
               Waiting for {seats[currentSeat]?.charName ?? `Player ${currentSeat + 1}`}...
             </span>
           </div>
@@ -302,15 +442,15 @@ export function AgentOverlay() {
 
       {/* Connection error */}
       {connectionError && (
-        <div className="absolute top-16 left-1/2 -translate-x-1/2 pointer-events-none" style={{ zIndex: 30 }}>
+        <div className="absolute pointer-events-none" style={{ top: '64px', left: '50%', transform: 'translateX(-50%)', zIndex: 30, maxWidth: 'calc(100vw - 32px)' }}>
           <div className="rounded-sm px-4 py-2" style={{ background: 'hsl(0 30% 8% / 0.92)', boxShadow: 'inset 0 0 0 1px hsl(0 60% 40% / 0.4)' }}>
             <span className="font-scribe italic text-red-400/80 text-xs">{connectionError}</span>
           </div>
         </div>
       )}
 
-      {/* Human turn input */}
-      {gamePhase === 'human-turn' && currentSeat === mySeat && (
+      {/* Human turn input — show for current seat in multiplayer, or own seat in solo */}
+      {gamePhase === 'human-turn' && (isSolo ? currentSeat === mySeat : true) && (
         <TurnInput onSubmit={handleHumanAction} />
       )}
 
